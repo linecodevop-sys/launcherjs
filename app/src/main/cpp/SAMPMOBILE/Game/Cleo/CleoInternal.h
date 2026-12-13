@@ -31,7 +31,11 @@
 namespace cleo_internal {
 
 constexpr uint32_t kCleoVerGtaSa200Plus = 17; // VER_GTASA_2_00_OR_HIGHER
-constexpr uint32_t kHandleBase = 0x7E000001u;
+constexpr uint32_t kHandleBase = 0x80000001u;
+// Scripts perform pointer arithmetic on handles (ped+1820, label+offset).
+// 64 KiB apart so base+N (< the largest registered span) can never land on
+// another live handle; ~28k handles fit below the wrap point.
+constexpr uint32_t kHandleStride = 0x00010000u;
 constexpr int kMaxStepsPerTick = 4096;
 constexpr int kMaxScmCallDepth = 32;
 constexpr int kMaxSharedVars = 1024;
@@ -59,6 +63,7 @@ struct PtrHandleEntry {
 	void* ptr = nullptr;
 	size_t size = 0;
 	bool owned = false;
+	bool writable = false;
 };
 
 struct TouchFinger {
@@ -111,6 +116,8 @@ using FnSetHelpMsg = void (*)(const char*, uint16_t*, bool, bool, bool, uint32_t
 using FnAddMessage = void (*)(const char*, uint16_t*, uint32_t, uint16_t, bool);
 using FnAddBigMessage = void (*)(uint16_t*, uint32_t, uint16_t);
 using FnCTextGet = uint16_t* (*)(void*, const char*);
+using FnGetWidgetPosition = bool (*)(int, float&, float&, float&, float&);
+using FnGetWidgetValue2 = void (*)(int, float&, float&);
 
 extern bool g_enabled;
 extern bool g_symbolsReady;
@@ -123,6 +130,7 @@ extern FILE* g_logFile;
 extern std::mutex g_logMutex;
 
 extern uintptr_t g_gtasaBase;
+extern uintptr_t g_gtasaEnd;
 extern uint32_t* g_scriptParams;
 extern uint8_t* g_scriptSpace;
 extern uint32_t* g_timerMs;
@@ -140,10 +148,13 @@ extern FnAddMessage g_fnAddMessage;
 extern FnAddMessage g_fnAddMessageJumpQ;
 extern FnAddBigMessage g_fnAddBigMessage;
 extern FnCTextGet g_fnCTextGet;
+extern FnGetWidgetPosition g_fnGetWidgetPosition;
+extern FnGetWidgetValue2 g_fnGetWidgetValue2;
 
 extern std::vector<CleoScript> g_scripts;
 extern std::unordered_map<std::string, std::vector<uint16_t>> g_customGxt;
 extern std::mutex g_gxtMutex;
+extern std::unordered_map<uint32_t, std::string> g_symbolHandles;
 
 extern std::unordered_map<uint32_t, uint32_t> g_mutexVars;
 extern std::array<uint32_t, kMaxSharedVars> g_sharedVars;
@@ -185,8 +196,11 @@ std::string toLowerAscii(const std::string& s);
 bool endsWithIgnoreCase(const std::string& s, const std::string& suffix);
 std::vector<uint16_t> asciiToWide(const std::string& s);
 std::string wideGxtToUtf8(const uint16_t* w);
-uint32_t registerHandle(void* ptr, size_t size = 0, bool owned = false);
+uint32_t registerHandle(void* ptr, size_t size = 0, bool owned = false, bool writable = false);
 void* resolveHandleOrAddr(uint32_t addr, bool addImageBase, size_t* outSize = nullptr);
+uint32_t* resolveContextPointer(uint32_t value);
+bool isReadableMemory(uintptr_t addr, size_t size);
+bool isWritableMemory(uintptr_t addr, size_t size);
 bool readBoundedCStr(const char*& cursor, const char* end, std::string& out, size_t maxLen = 256);
 void resetTouchFingers();
 void addCustomGxtEntry(const std::string& rawKey, const std::string& value);

@@ -57,7 +57,8 @@ void onGameFrame(bool netActive)
 	if (netActive && pAudioStream) {
 		pAudioStream->Process();
 	}
-	CleoEngine::process();
+	// CleoEngine::process() is driven from the Render2dStuff hook, before the
+	// native HUD draw, so 0x045A text is rendered in the same frame.
 }
 
 void onUiRender(ImGuiRenderer* renderer, float displayW, float displayH, bool netActive, bool hideVoiceSpeakers)

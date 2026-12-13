@@ -1,5 +1,7 @@
 #include "CleoInternal.h"
 
+#include <link.h>
+
 namespace cleo_internal {
 
 bool g_enabled = false;
@@ -13,6 +15,7 @@ FILE* g_logFile = nullptr;
 std::mutex g_logMutex;
 
 uintptr_t g_gtasaBase = 0;
+uintptr_t g_gtasaEnd = 0;
 uint32_t* g_scriptParams = nullptr;
 uint8_t* g_scriptSpace = nullptr;
 uint32_t* g_timerMs = nullptr;
@@ -30,10 +33,13 @@ FnAddMessage g_fnAddMessage = nullptr;
 FnAddMessage g_fnAddMessageJumpQ = nullptr;
 FnAddBigMessage g_fnAddBigMessage = nullptr;
 FnCTextGet g_fnCTextGet = nullptr;
+FnGetWidgetPosition g_fnGetWidgetPosition = nullptr;
+FnGetWidgetValue2 g_fnGetWidgetValue2 = nullptr;
 
 std::vector<CleoScript> g_scripts;
 std::unordered_map<std::string, std::vector<uint16_t>> g_customGxt;
 std::mutex g_gxtMutex;
+std::unordered_map<uint32_t, std::string> g_symbolHandles;
 
 std::unordered_map<uint32_t, uint32_t> g_mutexVars;
 std::array<uint32_t, kMaxSharedVars> g_sharedVars{};
@@ -152,19 +158,22 @@ std::string wideGxtToUtf8(const uint16_t* w)
 // ---------------------------------------------------------------------------
 // 32-bit Pointer Handle Registry (safe across arm64 and arm32)
 // ---------------------------------------------------------------------------
-uint32_t registerHandle(void* ptr, size_t size, bool owned)
+uint32_t registerHandle(void* ptr, size_t size, bool owned, bool writable)
 {
 	if (!ptr) return 0;
 	if (!owned) {
-		for (const auto& kv : g_ptrHandles) {
+		for (auto& kv : g_ptrHandles) {
 			if (!kv.second.owned && kv.second.ptr == ptr) {
+				if (size > kv.second.size) kv.second.size = size;
+				if (writable) kv.second.writable = true;
 				return kv.first;
 			}
 		}
 	}
-	uint32_t h = g_nextHandle++;
-	if (g_nextHandle < kHandleBase) g_nextHandle = kHandleBase;
-	g_ptrHandles[h] = PtrHandleEntry{ptr, size, owned};
+	uint32_t h = g_nextHandle;
+	g_nextHandle += kHandleStride;
+	if (g_nextHandle < kHandleBase || g_nextHandle > 0xF0000000u) g_nextHandle = kHandleBase;
+	g_ptrHandles[h] = PtrHandleEntry{ptr, size, owned, writable};
 	return h;
 }
 
@@ -177,15 +186,98 @@ void* resolveHandleOrAddr(uint32_t addr, bool addImageBase, size_t* outSize)
 			if (outSize) *outSize = it->second.size;
 			return it->second.ptr;
 		}
+		// 32-bit scripts frequently do pointer arithmetic on handles, e.g.
+		// CPools::GetPed() then read_mem at ped + 1820. Resolve handle+delta
+		// when the resulting address still falls inside the registered range.
+		for (auto& kv : g_ptrHandles) {
+			if (addr <= kv.first) continue;
+			const size_t delta = static_cast<size_t>(addr - kv.first);
+			if (delta < kv.second.size) {
+				if (outSize) *outSize = kv.second.size - delta;
+				return static_cast<uint8_t*>(kv.second.ptr) + delta;
+			}
+		}
 	}
 	if (addImageBase) {
-		return reinterpret_cast<void*>(g_gtasaBase + static_cast<uintptr_t>(addr));
+		if (!g_gtasaBase) return nullptr;
+		const uintptr_t off = static_cast<uintptr_t>(addr);
+		const uintptr_t span = (g_gtasaEnd > g_gtasaBase) ? (g_gtasaEnd - g_gtasaBase) : 0;
+		if (span && off >= span) return nullptr;
+		if (outSize && span) *outSize = span - off;
+		return reinterpret_cast<void*>(g_gtasaBase + off);
 	}
 #if defined(__arm__)
-	return reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+	// A raw 32-bit address (often a truncated pointer read out of a game
+	// structure) is only safe to hand back when it is actually mapped.
+	if (addr && isReadableMemory(static_cast<uintptr_t>(addr), 1)) {
+		if (outSize) *outSize = 1;
+		return reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+	}
+	return nullptr;
 #else
 	return nullptr;
 #endif
+}
+
+uint32_t* resolveContextPointer(uint32_t value)
+{
+	// CLEO context registers are 32-bit. On arm64, pointers returned by native
+	// calls are registered as handles; convert them back to real pointers here.
+	if (void* p = resolveHandleOrAddr(value, false)) {
+		return reinterpret_cast<uint32_t*>(p);
+	}
+	return reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(value));
+}
+
+static bool checkMemoryPerm(uintptr_t addr, size_t size, char perm)
+{
+	if (!addr) return false;
+	FILE* f = fopen("/proc/self/maps", "r");
+	if (!f) return false;
+	char line[512];
+	bool ok = false;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long start = 0, end = 0;
+		char perms[8]{};
+		if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+		if (addr >= start && addr + size <= end) {
+			ok = (perms[0] == perm);
+			break;
+		}
+	}
+	fclose(f);
+	return ok;
+}
+
+bool isReadableMemory(uintptr_t addr, size_t size)
+{
+	return checkMemoryPerm(addr, size, 'r');
+}
+
+bool isWritableMemory(uintptr_t addr, size_t size)
+{
+	return checkMemoryPerm(addr, size, 'w');
+}
+
+static uintptr_t findModuleEnd(uintptr_t base)
+{
+	struct Ctx {
+		uintptr_t base;
+		uintptr_t end;
+	} ctx{base, base};
+	dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
+		Ctx* c = static_cast<Ctx*>(data);
+		if (static_cast<uintptr_t>(info->dlpi_addr) != c->base) return 0;
+		for (int i = 0; i < info->dlpi_phnum; ++i) {
+			const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+			if (ph.p_type != PT_LOAD) continue;
+			const uintptr_t end = c->base + static_cast<uintptr_t>(ph.p_vaddr) +
+			                      static_cast<uintptr_t>(ph.p_memsz);
+			if (end > c->end) c->end = end;
+		}
+		return 1;
+	}, &ctx);
+	return ctx.end;
 }
 
 bool readBoundedCStr(const char*& cursor, const char* end, std::string& out, size_t maxLen)
@@ -544,6 +636,7 @@ void CleoEngine::initialize(const std::string& gameDir)
 		if (kv.second.owned && kv.second.ptr) free(kv.second.ptr);
 	}
 	g_ptrHandles.clear();
+	g_symbolHandles.clear();
 	g_nextHandle = kHandleBase;
 	g_nextFileHandle = 0x5F000001u;
 	{
@@ -583,6 +676,7 @@ void CleoEngine::initialize(const std::string& gameDir)
 	}
 
 	g_gtasaBase = g_saSym->GetLibAddr();
+	g_gtasaEnd = g_gtasaBase ? findModuleEnd(g_gtasaBase) : 0;
 	g_scriptParams = eng::as<uint32_t*>(eng::Sym::ScriptParams);
 	g_scriptSpace = eng::as<uint8_t*>(eng::Sym::CTheScripts_ScriptSpace);
 	g_timerMs = eng::as<uint32_t*>(eng::Sym::CTimer_m_snTimeInMilliseconds);
@@ -600,6 +694,18 @@ void CleoEngine::initialize(const std::string& gameDir)
 	g_fnAddMessageJumpQ = eng::as<FnAddMessage>(eng::Sym::CMessages_AddMessageJumpQ);
 	g_fnAddBigMessage = eng::as<FnAddBigMessage>(eng::Sym::CMessages_AddBigMessage);
 	g_fnCTextGet = eng::as<FnCTextGet>(eng::Sym::CText_Get);
+	// Dynamic lookups: these are used by SA-Mobile widget opcodes and are not
+	// part of the static symbol table. Missing entries degrade to safe defaults.
+	g_fnGetWidgetPosition = reinterpret_cast<FnGetWidgetPosition>(eng::lookup(
+		"_ZN15CTouchInterface17GetWidgetPositionENS_9WidgetIDsERfS1_S1_S1_"));
+	g_fnGetWidgetValue2 = reinterpret_cast<FnGetWidgetValue2>(eng::lookup(
+		"_ZN15CTouchInterface15GetWidgetValue2ENS_9WidgetIDsEPfS1_"));
+	if (!g_fnGetWidgetPosition) {
+		cleoLog("WARN: CTouchInterface::GetWidgetPosition not resolved; 0A5D returns safe defaults");
+	}
+	if (!g_fnGetWidgetValue2) {
+		cleoLog("WARN: CTouchInterface::GetWidgetValue2 not resolved; 0A5B returns safe defaults");
+	}
 
 	g_symbolsReady = (g_scriptParams && g_scriptSpace && g_timerMs &&
 	                  g_fnInitScript && g_fnProcessOneCmd && g_fnCollectParams &&

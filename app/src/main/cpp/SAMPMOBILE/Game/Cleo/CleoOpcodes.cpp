@@ -204,7 +204,12 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			uint32_t* outVar = g_fnGetVarPtr(&sc.thread, 0);
 			uint8_t* target = nullptr;
 			if (readTargetLabelOffset(sc, target) && outVar) {
-				*outVar = registerHandle(target, sc.code.data() + sc.code.size() - target, false);
+				// Register one base handle per script buffer and return
+				// base+offset. Scripts add to label pointers freely; a separate
+				// handle per label would let base+N alias a later handle.
+				// Script code is writable: PC HUD decrypts itself in place.
+				uint32_t base = registerHandle(sc.code.data(), sc.code.size(), false, true);
+				*outVar = base ? base + static_cast<uint32_t>(target - sc.code.data()) : 0;
 			}
 			return true;
 		}
@@ -216,12 +221,56 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			if (!sym && !symName.empty()) {
 				sym = dlsym(RTLD_DEFAULT, symName.c_str());
 			}
-			if (outVar) *outVar = registerHandle(sym, 0, false);
+			// Give symbol pointers a small readable span: mobile scripts add
+			// structure offsets to a symbol (PC HUD reads CWorld::Players+72)
+			// and then use 0DD8 with add_ib 0. 4 KiB stays inside libGTASA's
+			// mapped segments for every data/function symbol used by scripts.
+			uint32_t h = registerHandle(sym, 0x1000, false);
+			if (h && !symName.empty()) g_symbolHandles[h] = symName;
+			if (outVar) *outVar = h;
 			return true;
 		}
-		case 0x0DD2: { // CONTEXT_CALL (32-bit only; safe no-op on 64-bit)
+		case 0x0DD2: { // CONTEXT_CALL (safe whitelist for 64-bit SA-MP)
 			g_fnCollectParams(&sc.thread, 1);
-			cleoLog("Script '%s': 0DD2 CONTEXT_CALL skipped (unsafe in dual-ABI/SA-MP)", sc.fileName.c_str());
+			const uint32_t fnHandle = g_scriptParams[0];
+			void* fn = resolveHandleOrAddr(fnHandle, false);
+			auto symIt = g_symbolHandles.find(fnHandle);
+			const std::string symName = (symIt != g_symbolHandles.end()) ? symIt->second : std::string();
+			if (!fn || symName.empty()) {
+				cleoLog("Script '%s': 0DD2 call to unknown function handle 0x%08X skipped",
+				        sc.fileName.c_str(), fnHandle);
+				return true;
+			}
+
+			// Native entry points used by the shipped mobile CLEO scripts. Arity
+			// and argument width are known here, so 64-bit ARM never receives a
+			// truncated 32-bit pointer or a garbage vararg list.
+			if (symName == "_ZN6CPools6GetPedEi") {
+				using Fn = void* (*)(int);
+				void* ped = reinterpret_cast<Fn>(fn)(static_cast<int>(sc.context[0]));
+				// CPed is >0x800 bytes; range also lets scripts do ped+offset
+				// arithmetic (SwitchWeapons reads the selected weapon slot).
+				sc.context[0] = ped ? registerHandle(ped, 0x4000, false) : 0;
+				return true;
+			}
+			if (symName == "_Z14AsciiToGxtCharPKcPt") {
+				using Fn = void (*)(const char*, uint16_t*);
+				const char* src = reinterpret_cast<const char*>(resolveContextPointer(sc.context[0]));
+				uint16_t* dst = reinterpret_cast<uint16_t*>(resolveContextPointer(sc.context[1]));
+				if (src && dst) reinterpret_cast<Fn>(fn)(src, dst);
+				return true;
+			}
+			if (symName == "_ZN9CMessages13AddBigMessageEPtjt") {
+				using Fn = void (*)(uint16_t*, uint32_t, uint16_t);
+				uint16_t* text = reinterpret_cast<uint16_t*>(resolveContextPointer(sc.context[0]));
+				if (text) {
+					reinterpret_cast<Fn>(fn)(text, sc.context[1], static_cast<uint16_t>(sc.context[2]));
+				}
+				return true;
+			}
+
+			cleoLog("Script '%s': 0DD2 native call '%s' not whitelisted, skipped",
+			        sc.fileName.c_str(), symName.c_str());
 			return true;
 		}
 		case 0x0DD3: { // CONTEXT_SET_REG
@@ -275,10 +324,42 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			uint32_t val = g_scriptParams[1];
 			uint32_t sz = std::min<uint32_t>(g_scriptParams[2], 4);
 			bool addBase = g_scriptParams[3] != 0;
-			// Only allow writing to CLEO-owned handles (protects libGTASA.so code on 64-bit)
+			if (addBase) {
+				// Image-base writes normally target game globals in .data/.bss.
+				// Several ported scripts carry PC-era offsets that point into
+				// libGTASA's read-only .text on this build; writing there would
+				// corrupt RenderWare/zlib code and crash the process. Only write
+				// when /proc/self/maps says the destination is currently
+				// writable, otherwise skip the patch and keep the script alive.
+				uintptr_t dst = g_gtasaBase ? g_gtasaBase + static_cast<uintptr_t>(addr) : 0;
+				if (dst && isWritableMemory(dst, sz)) {
+					memcpy(reinterpret_cast<void*>(dst), &val, sz);
+				} else {
+					static int skipped = 0;
+					if (skipped < 8) {
+						++skipped;
+						cleoLog("Script '%s': skipped read-only image write at +0x%X (incompatible offset for this libGTASA build)",
+						        sc.fileName.c_str(), addr);
+					}
+				}
+				return true;
+			}
+			// Exact handle first, then handle+delta. Only CLEO-owned buffers and
+			// registered script code/data may be written; libGTASA stays safe.
 			auto it = g_ptrHandles.find(addr);
-			if (!addBase && it != g_ptrHandles.end() && it->second.ptr && sz <= it->second.size) {
+			if (it != g_ptrHandles.end() && it->second.ptr && sz <= it->second.size &&
+			    (it->second.owned || it->second.writable)) {
 				memcpy(it->second.ptr, &val, sz);
+				return true;
+			}
+			for (auto& kv : g_ptrHandles) {
+				if (addr <= kv.first) continue;
+				const size_t delta = static_cast<size_t>(addr - kv.first);
+				if (delta < kv.second.size && sz <= kv.second.size - delta &&
+				    (kv.second.owned || kv.second.writable)) {
+					memcpy(static_cast<uint8_t*>(kv.second.ptr) + delta, &val, sz);
+					break;
+				}
 			}
 			return true;
 		}
@@ -502,6 +583,52 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			int32_t* outVar = reinterpret_cast<int32_t*>(g_fnGetVarPtr(&sc.thread, 0));
 			std::lock_guard<std::mutex> lock(g_touchMutex);
 			if (outVar) *outVar = g_scriptMenu.activeIndex;
+			return true;
+		}
+
+		// -------- SA-Mobile Widget Opcodes --------
+		// 0A5D is a native opcode, but its stock handler calls
+		// CTouchInterface::GetWidgetPosition() after consuming only the widget ID
+		// and early-returns without consuming the four output variables when the
+		// widget is absent. That desyncs the script IP (the old HUD scripts then
+		// execute the output-variable bytes 03 14 / 03 1E as opcodes).
+		case 0x0A5B: { // GET_WIDGET_VALUE2(widget, outA, outB)
+			g_fnCollectParams(&sc.thread, 1);
+			int widget = static_cast<int>(g_scriptParams[0]);
+			if (widget == 87) widget = 160; // legacy WIDGET_PLAYER_INFO
+			float a = 0.0f, b = 0.0f;
+			if (g_fnGetWidgetValue2) g_fnGetWidgetValue2(widget, a, b);
+			memcpy(&g_scriptParams[0], &a, 4);
+			memcpy(&g_scriptParams[1], &b, 4);
+			g_fnStoreParams(&sc.thread, 2);
+			return true;
+		}
+		case 0x0A5D: { // GET_WIDGET_POSITION(widget, outX, outY, outW, outH)
+			g_fnCollectParams(&sc.thread, 1);
+			int widget = static_cast<int>(g_scriptParams[0]);
+			// The shipped "PC HUD" scripts were compiled for an older SA-Mobile
+			// widget table where 0x57 was WIDGET_PLAYER_INFO. In 2.10 that slot is
+			// basketball and the player HUD moved to 0xA0. Remap the legacy anchor
+			// so health/armour/money/ammo overlays track the real HUD.
+			if (widget == 87) widget = 160;
+			float x = -10000.0f, y = -10000.0f, w = 1.0f, h = 1.0f;
+			bool ok = g_fnGetWidgetPosition && g_fnGetWidgetPosition(widget, x, y, w, h);
+			if (!ok) {
+				static uint32_t lastLogWidget = 0xFFFFFFFFu;
+				if (lastLogWidget != static_cast<uint32_t>(widget)) {
+					lastLogWidget = static_cast<uint32_t>(widget);
+					cleoLog("0A5D widget %d has no position (HUD overlay hidden)", widget);
+				}
+				x = -10000.0f;
+				y = -10000.0f;
+				w = 1.0f;
+				h = 1.0f;
+			}
+			memcpy(&g_scriptParams[0], &x, 4);
+			memcpy(&g_scriptParams[1], &y, 4);
+			memcpy(&g_scriptParams[2], &w, 4);
+			memcpy(&g_scriptParams[3], &h, 4);
+			g_fnStoreParams(&sc.thread, 4);
 			return true;
 		}
 

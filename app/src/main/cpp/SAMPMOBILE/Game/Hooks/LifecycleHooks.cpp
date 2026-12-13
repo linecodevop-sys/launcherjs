@@ -9,6 +9,7 @@
 #include "../TouchCombat.h"
 #include "../TouchWidgets.h"
 #include "../ThreadOptimizer.h"
+#include "../CleoEngine.h"
 #include "../Util.h"
 #include "../Engine/PatchRegistry.h"
 #include "../Engine/Symbols.h"
@@ -227,6 +228,13 @@ DECL_HOOK(void, Render2dStuff)
 	if (ConsumePendingScreenshot(1)) {
 		CaptureCurrentFramebufferToPng(1);
 	}
+
+	// CLEO must run before the native HUD draw: 0x045A queues intro text for
+	// the current render pass, and CHud::DrawScriptText consumes/resets that
+	// queue inside Render2dStuff(). Running CLEO afterwards leaves every
+	// queued line pending until the 95-line limit makes 0x045A abort halfway
+	// through its parameter list (Ammo/Surplus overlays then die with 0x1403).
+	CleoEngine::process();
 
 	Render2dStuff();
 
