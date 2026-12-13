@@ -229,7 +229,7 @@ uint32_t* resolveContextPointer(uint32_t value)
 	return reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(value));
 }
 
-static bool checkMemoryPerm(uintptr_t addr, size_t size, char perm)
+static bool checkMemoryPerm(uintptr_t addr, size_t size, int index, char perm)
 {
 	if (!addr) return false;
 	FILE* f = fopen("/proc/self/maps", "r");
@@ -241,7 +241,7 @@ static bool checkMemoryPerm(uintptr_t addr, size_t size, char perm)
 		char perms[8]{};
 		if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
 		if (addr >= start && addr + size <= end) {
-			ok = (perms[0] == perm);
+			ok = (perms[index] == perm);
 			break;
 		}
 	}
@@ -251,12 +251,12 @@ static bool checkMemoryPerm(uintptr_t addr, size_t size, char perm)
 
 bool isReadableMemory(uintptr_t addr, size_t size)
 {
-	return checkMemoryPerm(addr, size, 'r');
+	return checkMemoryPerm(addr, size, 0, 'r');
 }
 
 bool isWritableMemory(uintptr_t addr, size_t size)
 {
-	return checkMemoryPerm(addr, size, 'w');
+	return checkMemoryPerm(addr, size, 1, 'w');
 }
 
 static uintptr_t findModuleEnd(uintptr_t base)
