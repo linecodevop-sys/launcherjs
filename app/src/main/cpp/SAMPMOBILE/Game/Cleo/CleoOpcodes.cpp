@@ -595,7 +595,9 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 		case 0x0A5B: { // GET_WIDGET_VALUE2(widget, outA, outB)
 			g_fnCollectParams(&sc.thread, 1);
 			int widget = static_cast<int>(g_scriptParams[0]);
-			if (widget == 87) widget = 160; // legacy WIDGET_PLAYER_INFO
+			// 0x25 and 0x57 are both legacy WIDGET_PLAYER_INFO ids used by
+			// different HUD script packs; 2.10 moved it to 0xA0.
+			if (widget == 0x25 || widget == 0x57) widget = 160;
 			float a = 0.0f, b = 0.0f;
 			if (g_fnGetWidgetValue2) g_fnGetWidgetValue2(widget, a, b);
 			memcpy(&g_scriptParams[0], &a, 4);
@@ -610,7 +612,7 @@ bool handleCustomOpcode(CleoScript& sc, uint16_t rawOp)
 			// widget table where 0x57 was WIDGET_PLAYER_INFO. In 2.10 that slot is
 			// basketball and the player HUD moved to 0xA0. Remap the legacy anchor
 			// so health/armour/money/ammo overlays track the real HUD.
-			if (widget == 87) widget = 160;
+			if (widget == 0x25 || widget == 0x57) widget = 160;
 			float x = -10000.0f, y = -10000.0f, w = 1.0f, h = 1.0f;
 			bool ok = g_fnGetWidgetPosition && g_fnGetWidgetPosition(widget, x, y, w, h);
 			if (!ok) {
